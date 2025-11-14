@@ -1,0 +1,278 @@
+import time
+from dataclasses import dataclass
+import ctypes
+from ctypes import wintypes
+
+import pyautogui
+from pynput import mouse, keyboard
+
+
+# ---------------- CONFIG ---------------- #
+
+@dataclass
+class SideScrollConfig:
+    # Base pixels to move windows per scroll "step"
+    # (actual movement = step * max(1, |dy|))
+    step: int = 140
+
+    # Height (in pixels) of the bottom zone that acts as our "scroll bar"
+    bottom_zone_height: int = 60
+
+    # Minimum time (seconds) between shifts to avoid insane spam
+    cooldown: float = 0.05
+
+
+CONFIG = SideScrollConfig()
+last_scroll_time = 0.0
+ENABLED = True  # F8 toggles this
+
+
+# ---------------- WINAPI SETUP (ctypes) ---------------- #
+
+user32 = ctypes.windll.user32
+
+EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left",   wintypes.LONG),
+        ("top",    wintypes.LONG),
+        ("right",  wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+# Function prototypes
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+
+user32.MoveWindow.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, wintypes.BOOL]
+user32.MoveWindow.restype = wintypes.BOOL
+
+# virtual screen metrics (handles multi-monitor)
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+
+def get_class_name(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def get_window_text(hwnd: int) -> str:
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length == 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
+
+
+def is_normal_window(hwnd: int) -> bool:
+    """
+    Filter out taskbar, desktop, and other system windows.
+    Keep only visible, non-minimized normal app windows.
+    """
+    if not user32.IsWindowVisible(hwnd):
+        return False
+    if user32.IsIconic(hwnd):
+        return False
+
+    class_name = get_class_name(hwnd)
+    title = get_window_text(hwnd)
+
+    # Exclude desktop, worker windows, taskbar, etc.
+    if class_name in ("Progman", "WorkerW", "Shell_TrayWnd"):
+        return False
+
+    # Ignore some nameless utility / control windows
+    if not title and class_name == "Button":
+        return False
+
+    return True
+
+
+def get_windows():
+    """
+    Return list of (hwnd, rect) for all top-level normal windows.
+    rect = (left, top, right, bottom)
+    """
+    windows = []
+
+    @EnumWindowsProc
+    def callback(hwnd, lParam):
+        if is_normal_window(hwnd):
+            rect = RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                windows.append((
+                    hwnd,
+                    (rect.left, rect.top, rect.right, rect.bottom)
+                ))
+        return True  # continue enumeration
+
+    user32.EnumWindows(callback, 0)
+    return windows
+
+
+def shift_windows(dx: int):
+    global last_scroll_time
+
+    now = time.time()
+    if now - last_scroll_time < CONFIG.cooldown:
+        return
+
+    last_scroll_time = now
+
+    windows = get_windows()
+    if not windows:
+        return
+
+    # Uncomment if you want debug logs:
+    # print(f"Shifting {len(windows)} windows by dx={dx}")
+
+    for hwnd, rect in windows:
+        left, top, right, bottom = rect
+        width = right - left
+        height = bottom - top
+
+        new_left = left + dx
+        new_top = top  # no vertical move
+
+        user32.MoveWindow(hwnd, new_left, new_top, width, height, True)
+
+
+def reset_windows_into_view():
+    """
+    Rough 'panic reset':
+    - Get virtual screen bounds (all monitors)
+    - If a window is entirely off to the left/right/top/bottom, pull it back inside.
+    """
+    windows = get_windows()
+    if not windows:
+        return
+
+    vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+
+    vright = vx + vw
+    vbottom = vy + vh
+
+    print(f"Resetting {len(windows)} windows into visible area.")
+
+    margin = 40  # how far inside to snap back
+
+    for hwnd, rect in windows:
+        left, top, right, bottom = rect
+        width = right - left
+        height = bottom - top
+
+        new_left = left
+        new_top = top
+
+        # If completely off to the left or right, bring it back
+        if right < vx:
+            new_left = vx + margin
+        elif left > vright:
+            new_left = vright - width - margin
+
+        # If completely off top/bottom, bring back (just in case)
+        if bottom < vy:
+            new_top = vy + margin
+        elif top > vbottom:
+            new_top = vbottom - height - margin
+
+        if new_left != left or new_top != top:
+            user32.MoveWindow(hwnd, new_left, new_top, width, height, True)
+
+
+# ---------------- INPUT HANDLERS ---------------- #
+
+def on_scroll(x, y, dx, dy):
+    """
+    dy > 0 => scroll up, dy < 0 => scroll down.
+
+    We interpret:
+      scroll down => pan content LEFT  (negative dx)
+      scroll up   => pan content RIGHT (positive dx)
+
+    Movement scales with |dy| so harder scroll = more shift.
+    Only triggers when mouse is in the bottom zone and scrolling is ENABLED.
+    """
+    global ENABLED
+    if not ENABLED:
+        return
+
+    screen_width, screen_height = pyautogui.size()
+
+    # Only act if we're near the bottom "scroll bar" zone
+    if y < screen_height - CONFIG.bottom_zone_height:
+        return
+
+    if dy < 0:
+        # Scroll down -> move windows left
+        move = -CONFIG.step * max(1, abs(dy))
+        shift_windows(move)
+    elif dy > 0:
+        # Scroll up -> move windows right
+        move = CONFIG.step * max(1, abs(dy))
+        shift_windows(move)
+
+
+def on_key_press(key):
+    global ENABLED
+    try:
+        if key == keyboard.Key.f8:
+            ENABLED = not ENABLED
+            print(f"[F8] Side scroll ENABLED = {ENABLED}")
+        elif key == keyboard.Key.f9:
+            print("[F9] Resetting windows into view...")
+            reset_windows_into_view()
+    except Exception as e:
+        print("Key handler error:", e)
+
+
+def main():
+    print("Sideways Desktop Scroll (ctypes edition v2) 🌀")
+    print("Bottom scroll zone: last", CONFIG.bottom_zone_height, "pixels of screen.")
+    print("Controls:")
+    print("  - Scroll wheel at bottom edge: move all windows left/right")
+    print("  - F8: toggle scrolling on/off")
+    print("  - F9: reset all windows into visible area")
+    print("  - Ctrl+C in this terminal: quit\n")
+
+    time.sleep(1.0)
+
+    key_listener = keyboard.Listener(on_press=on_key_press)
+    key_listener.start()
+
+    with mouse.Listener(on_scroll=on_scroll) as m_listener:
+        try:
+            m_listener.join()
+        except KeyboardInterrupt:
+            print("\nExiting. Desktop scroll disabled.")
+        finally:
+            key_listener.stop()
+
+
+if __name__ == "__main__":
+    main()
